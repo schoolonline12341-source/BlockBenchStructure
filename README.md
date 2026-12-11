@@ -1,6 +1,6 @@
 # BlockBenchStructure
 
-A Rust-only, local HTTP tool server for creating and editing Minecraft Bedrock `.mcstructure` files without a graphical interface or MCP client. The API is designed so an AI agent can inspect the available tool schemas, make plain HTTP/JSON calls, and export `.mcstructure`, `.mcpack`, and `.mcaddon` files.
+A Rust-only, local HTTP tool server for creating and editing Minecraft Bedrock `.mcstructure` files without a graphical interface or MCP client. The API is designed so an AI agent can inspect the available tool schemas, make plain HTTP/JSON calls, and export `.mcstructure`, `.mcpack`, and `.mcaddon` files, plus a configured world-generation ZIP package.
 
 ## Run
 
@@ -36,7 +36,11 @@ curl -X POST http://127.0.0.1:8000/api/call \
 
 Tool-specific routes also work: `POST /api/tools/<tool_name>` with the tool arguments as the JSON body. The server returns JSON containing either `{ "ok": true, "result": ... }` or `{ "ok": false, "error": ... }`.
 
-The current tool catalog includes structure create/import/list/info and block lookup, block palette search, set/fill/replace and atomic batch edits, transform, resize with explicit truncation confirmation, undo, layer inspection, export, and `structure_preview_html`. The HTML tool writes a standalone interactive preview file (not served on this port) with embedded download buttons for all three formats. After each completed structure, agents must generate and present that file; see [AGENTS.md](AGENTS.md). Structures with entities are refused for transforms/resizing rather than silently moving entity data incorrectly; block-position metadata is preserved or remapped where supported. See [the AI replication and operation guide](docs/AI_REPLICATION_GUIDE.md) for the full API workflow, data model, safety boundaries, and detailed instructions for another AI to recreate and extend this project.
+The current tool catalog includes structure create/import/list/info and block lookup, block palette search, set/fill/replace and atomic batch edits, transform, resize with explicit truncation confirmation, undo, layer inspection, standard export, natural-spawn ZIP export, and `structure_preview_html`. The HTML tool writes a standalone WebGL2 textured preview file (not served on this port) with a GPU-instanced block view, generated pixel textures, and embedded download buttons for all three formats. After each completed structure, agents must generate and present that file; see [AGENTS.md](AGENTS.md). Structures with entities are refused for transforms/resizing rather than silently moving entity data incorrectly; block-position metadata is preserved or remapped where supported. See [the AI replication and operation guide](docs/AI_REPLICATION_GUIDE.md) for the full API workflow, data model, safety boundaries, and detailed instructions for another AI to recreate and extend this project.
+
+## Natural-spawn ZIP export
+
+Use `structure_export_natural_zip` when a structure should be set up for Bedrock natural world generation. **Ask the user each time** for the target biome tags, placement (surface, underground, or underwater), and rarity; the API requires all three and supplies no defaults. The resulting `.zip` contains a behavior-pack manifest, the `.mcstructure` as an internal asset, matching `features/<name>.json` and `feature_rules/<name>.json`, and a README. It does not return a separate `.mcstructure` file. The ZIP is a source package: import it by packaging the behavior-pack folder contents as `.mcpack`, or copy the folder to the development behavior packs directory. Generation rules and in-game behavior have not been validated against Bedrock 1.26.70.
 
 ## Files and safety
 

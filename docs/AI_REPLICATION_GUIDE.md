@@ -80,7 +80,7 @@ Coordinates are zero-based `[x,y,z]`; `x` varies fastest in the stored cell arra
 
 ## 5. Tool catalog
 
-The live catalog currently contains these 16 tools:
+The live catalog currently contains these 17 tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -100,6 +100,7 @@ The live catalog currently contains these 16 tools:
 | `structure_slice` | Return a horizontal layer in bounded JSON for agent inspection. |
 | `structure_preview_html` | Write an offline, standalone interactive HTML preview with embedded download buttons for all three formats. Call this after completing any structure, then present the file itself. The view is capped at 50,000 visible blocks and the HTML at 96 MiB; a refused preview is not a completed deliverable. |
 | `structure_export` | Write `.mcstructure`, `.mcpack`, or `.mcaddon` and return a download path. |
+| `structure_export_natural_zip` | Write a ZIP source package with a behavior-pack manifest, embedded structure, feature JSON, feature-rule JSON, and install notes. Always ask the user for biome tags, placement, and rarity; all values are required and no defaults are assumed. |
 
 For batch operations, validate every edit against a clone before committing. If any operation is malformed or out of bounds, reject the whole batch and leave the live structure unchanged. This lets an agent group a deliberate edit plan efficiently without leaving a half-built result. The direct single-operation endpoints should use the same domain functions.
 
@@ -132,7 +133,7 @@ The generated page is self-contained and has:
 - Download buttons for `.mcstructure`, `.mcpack`, and `.mcaddon`. Their bytes are embedded in the HTML and downloads use browser Blob URLs. The page makes no HTTP requests and has no external libraries, textures, fonts, or network dependencies.
 - A 50,000 occupied-block render cap and a 96 MiB complete HTML file cap. If a cap is exceeded, return the tool error and ask for a reduced/simplified preview; do not imply the preview was generated.
 
-The view is a block-color 3D-style projection, not a Minecraft texture renderer. Use it for inspecting shape, orientation, layers, and palette at a glance. Pack download buttons operate locally in the user's browser; there is no API callback.
+The view is a WebGL2 textured voxel renderer. It builds a small procedural 16×16 pixel texture atlas from block identifiers and base colors, then draws blocks with GPU instancing in one draw call; it does not use Mojang texture assets. The layer control rebuilds only the instance list when changed. The viewer caps visible blocks at 50,000 and used block types at 256. It is intended to stay responsive at ordinary structure sizes, but is not a promise of zero lag on every device. Pack download buttons operate locally in the user's browser; there is no API callback.
 
 ## 8. Export and file safety
 
@@ -140,6 +141,7 @@ The view is a block-color 3D-style projection, not a Minecraft texture renderer.
 - `.mcstructure` is serialized directly as little-endian NBT.
 - `.mcpack` contains a version-2 behavior-pack manifest and `structures/<name>.mcstructure`.
 - `.mcaddon` contains nested behavior and resource `.mcpack` archives, each with a generated manifest UUID. The structure is in the behavior pack.
+- `structure_export_natural_zip` returns one `.zip` containing a behavior-pack source folder: manifest, `structures/blockbenchstructure/<name>.mcstructure`, and same-basename JSON files under `features/` and `feature_rules/`, plus `README.txt`. The `.mcstructure` is included internally, not returned as a separate export. Biome tag(s), placement (`surface`, `underground`, `underwater`), and the 1-in-N scatter denominator must be explicitly selected by the user for each call. This ZIP is not directly guaranteed to import as-is; follow the included README to package its contents as `.mcpack` or install the behavior pack folder. The generated feature rules have not been tested in Bedrock 1.26.70.
 - The server returns both a workspace-relative path and `/files/<filename>` download URL. Verify the downloaded file or archive before reporting success.
 - Import paths are canonicalized and must resolve below the repository root. File downloads are restricted to the exports directory. Never accept arbitrary output paths, shell strings, or traversal segments from a caller.
 - Each project is in memory. Export anything that must survive a server restart. The server does not edit world folders or install packs.
@@ -155,7 +157,7 @@ Run the relevant checks after changes:
 2. `cargo build --release --offline` — verify the production binary.
 3. Start the release binary on `0.0.0.0:8000`, then `curl` `/health` and `/api/tools`.
 4. Exercise a real HTTP workflow: create → batch fill/set → inspect a cell and `structure_info` → export `.mcstructure` → download it → import it under a second ID → compare dimensions/counts.
-5. Create `.mcpack` and `.mcaddon`; list each archive, parse every manifest as JSON, and verify the nested pack and structure file are present. These checks validate package shape, not in-game behavior.
+5. Create `.mcpack` and `.mcaddon`; list each archive, parse every manifest as JSON, and verify the nested pack and structure file are present. For `structure_export_natural_zip`, inspect ZIP paths, parse its manifest and both JSON files, and check that the feature identifier, structure path, feature-rule reference, user-selected biome tags, placement, and rarity agree. These checks validate package shape, not in-game behavior.
 6. Call `structure_preview_html`, open the resulting HTML directly from the workspace (never through port 8000), check that it has no network calls, syntax-check its inline JavaScript, decode all three embedded downloads, and present the HTML file. Check the render/file size refusal path too.
 7. Check refusal paths: malformed JSON, unknown tool, out-of-range coordinate, path outside workspace, duplicate ID, no-op undo, and resize truncation without explicit confirmation.
 8. Inspect `git status` and make sure only source/docs belong in Git. Keep `target/`, toolchain scratch, exported structures, preview HTML, and test packages out of the patch.

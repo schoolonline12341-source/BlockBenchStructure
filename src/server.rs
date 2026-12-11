@@ -106,6 +106,19 @@ fn execute(state:&mut AppState,name:&str,args:&Json)->Result<Json,(u16,String)>{
         "structure_export"=>{
             let id=arg_string(args,"id")?;let format=arg_string(args,"format")?;let s=project(state,&id)?.structure.clone();let exports=state.root.join("data/exports");let base=optional_string(args,"file_name").unwrap_or_else(||id.clone());let stem=safe_stem(&base)?;let path=match format.as_str(){"mcstructure"=>{let bytes=s.to_mcstructure().map_err(bad)?;let dest=unique_path(&exports,&stem,"mcstructure");write_new(&dest,&bytes)?;dest},"mcpack"=>make_pack(&exports,&stem,&s,false)?,"mcaddon"=>make_pack(&exports,&stem,&s,true)?,_=>return Err((400,"format must be 'mcstructure', 'mcpack', or 'mcaddon'".into()))};let rel=path.strip_prefix(&state.root).unwrap_or(&path).to_string_lossy().replace('\\',"/");let mut out=Json::object();out.insert("id",Json::String(id));out.insert("format",Json::String(format));out.insert("path",Json::String(rel.clone()));out.insert("download_url",Json::String(format!("/files/{}",path.file_name().unwrap_or_default().to_string_lossy())));out.insert("bytes",Json::Number(fs::metadata(&path).map(|m|m.len()).unwrap_or(0) as f64));out.insert("overwrote_existing",Json::Bool(false));Ok(out)
         },
+        "structure_export_natural_zip"=>{
+            let id=arg_string(args,"id")?;
+            let tags=args.get("biome_tags").and_then(Json::as_array).ok_or((400,"'biome_tags' must be a non-empty array of biome tags; ask the user which biomes to target".into()))?;
+            let tags:Vec<String>=tags.iter().map(|v|v.as_str().map(str::to_string).ok_or((400,"each biome_tags item must be a string".into()))).collect::<Result<_,_>>()?;
+            let placement=arg_string(args,"placement")?;
+            let denominator=args.get("rarity_denominator").and_then(Json::as_i64).ok_or((400,"'rarity_denominator' integer required; ask the user how rare placement should be".into()))?;
+            let s=project(state,&id)?.structure.clone();
+            let exports=state.root.join("data/exports");
+            let stem=safe_stem(&optional_string(args,"file_name").unwrap_or_else(||id.clone()))?;
+            let path=make_natural_spawn_zip(&exports,&stem,&s,&tags,&placement,denominator)?;
+            let rel=path.strip_prefix(&state.root).unwrap_or(&path).to_string_lossy().replace('\\',"/");
+            let mut out=Json::object();out.insert("id",Json::String(id));out.insert("format",Json::String("zip".into()));out.insert("path",Json::String(rel));out.insert("download_url",Json::String(format!("/files/{}",path.file_name().unwrap_or_default().to_string_lossy())));out.insert("bytes",Json::Number(fs::metadata(&path).map(|m|m.len()).unwrap_or(0) as f64));out.insert("overwrote_existing",Json::Bool(false));out.insert("contains_standalone_mcstructure_download",Json::Bool(false));out.insert("package_contents",Json::Array(vec![Json::String("behavior-pack manifest".into()),Json::String("structures/<namespace>/<name>.mcstructure".into()),Json::String("features/<name>.json".into()),Json::String("feature_rules/<name>.json".into()),Json::String("README.txt".into())]));Ok(out)
+        },
         _=>Err((404,format!("unknown tool '{name}'; inspect GET /api/tools before calling tools"))),
     }
 }
@@ -145,6 +158,68 @@ fn uuid()->String{let n=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_d
 fn json_quote(s:&str)->String{Json::String(s.into()).stringify()}
 fn safe_file_component(s:&str)->String{s.chars().map(|c|if c.is_ascii_alphanumeric()||c=='_'||c=='-' {c}else{'_'}).collect::<String>().trim_matches('_').to_string()}
 fn serve_file(path:&str,shared:&Shared)->Result<(u16,String,Vec<u8>,Vec<(String,String)>),(u16,String)>{let file_name=&path[7..];if file_name.is_empty()||file_name.contains('/')||file_name.contains('\\')||file_name.contains("..") {return Err((400,"invalid file name".into()));}let state=shared.lock().map_err(|_|(500,"project state lock poisoned".into()))?;let full=state.root.join("data/exports").join(file_name);let canonical=full.canonicalize().map_err(|_|(404,"export not found".into()))?;if !canonical.starts_with(state.root.join("data/exports").canonicalize().unwrap_or_else(|_|state.root.join("data/exports"))){return Err((403,"file is outside export directory".into()));}let body=fs::read(&canonical).map_err(|e|(404,e.to_string()))?;let filename=canonical.file_name().unwrap_or_default().to_string_lossy().to_string();let typ=if filename.ends_with(".mcstructure"){"application/octet-stream"}else{"application/zip"};Ok((200,typ.into(),body,vec![("Content-Disposition".into(),format!("attachment; filename=\"{filename}\""))]))}
+fn make_natural_spawn_zip(exports:&Path,stem:&str,s:&Structure,biome_tags:&[String],placement:&str,rarity_denominator:i64)->Result<PathBuf,(u16,String)>{
+    if biome_tags.is_empty()||biome_tags.len()>32{return Err((422,"biome_tags must contain 1..32 biome tags".into()));}
+    let mut tags=Vec::with_capacity(biome_tags.len());
+    for tag in biome_tags {
+        let normalized=tag.trim().to_ascii_lowercase();
+        if normalized.is_empty()||normalized.len()>64||normalized.chars().any(|c|!(c.is_ascii_lowercase()||c.is_ascii_digit()||c=='_')){return Err((422,format!("invalid biome tag '{tag}'; use lowercase Bedrock biome tags such as overworld, plains, forest, or desert")));}
+        if !tags.contains(&normalized){tags.push(normalized);}
+    }
+    if !["surface","underground","underwater"].contains(&placement){return Err((422,"placement must be 'surface', 'underground', or 'underwater'".into()));}
+    if !(1..=1_000_000).contains(&rarity_denominator){return Err((422,"rarity_denominator must be from 1 through 1,000,000 (chance is 1 in N per scatter attempt)".into()));}
+    let component=stem.chars().map(|c|if c.is_ascii_alphanumeric(){c.to_ascii_lowercase()}else{'_'}).collect::<String>().trim_matches('_').to_string();
+    let component=if component.is_empty(){"structure".to_string()}else{component};
+    let path=unique_path(exports,stem,"zip");
+    let nonce=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let temp=exports.join(format!(".stage-worldgen-{nonce:x}-{}",NEXT_FILE.fetch_add(1,Ordering::Relaxed)));
+    fs::create_dir(&temp).map_err(|e|(500,format!("create staging directory: {e}")))?;
+    let result=(||{
+        let pack=temp.join("behavior-pack");
+        write_pack_folder(&pack,&s.name,&[],"data")?;
+        let structure_dir=pack.join("structures/blockbenchstructure");
+        fs::create_dir_all(&structure_dir).map_err(|e|(500,format!("create structures directory: {e}")))?;
+        let data=s.to_mcstructure().map_err(bad)?;
+        fs::write(structure_dir.join(format!("{component}.mcstructure")),data).map_err(|e|(500,format!("write structure into ZIP: {e}")))?;
+        let feature_dir=pack.join("features");let rules_dir=pack.join("feature_rules");
+        fs::create_dir_all(&feature_dir).map_err(|e|(500,format!("create features directory: {e}")))?;
+        fs::create_dir_all(&rules_dir).map_err(|e|(500,format!("create feature_rules directory: {e}")))?;
+        let feature=natural_feature_json(&component,placement);
+        let rules=natural_feature_rules_json(&component,&tags,placement,rarity_denominator);
+        let feature_bytes=feature.stringify();let rules_bytes=rules.stringify();
+        fs::write(feature_dir.join(format!("{component}.json")),feature_bytes).map_err(|e|(500,format!("write feature JSON: {e}")))?;
+        fs::write(rules_dir.join(format!("{component}.json")),rules_bytes).map_err(|e|(500,format!("write feature rule JSON: {e}")))?;
+        let readme=format!("Natural-spawning Bedrock behavior pack\n\nImport instructions: zip the contents of this folder as a .mcpack, or copy this folder into the development_behavior_packs directory. Enable the behavior pack in a world and generate new chunks.\n\nPlacement: {placement}\nBiome tags: {}\nScatter chance: 1 in {rarity_denominator} per feature scatter attempt. Actual frequency varies with biome coverage and Bedrock world generation.\n\nThis package contains the .mcstructure as an internal pack asset; it is not provided as a separate .mcstructure download. In-game compatibility has not been verified by this generator.\n",tags.join(", "));
+        fs::write(pack.join("README.txt"),readme).map_err(|e|(500,format!("write pack README: {e}")))?;
+        zip_dir(&pack,&path)
+    })();
+    let _=fs::remove_dir_all(&temp);
+    if let Err(e)=result{let _=fs::remove_file(&path);return Err(e);}Ok(path)
+}
+fn natural_feature_json(name:&str,placement:&str)->Json{
+    let mut feature=Json::object();feature.insert("format_version",Json::String("1.13.0".into()));
+    let mut desc=Json::object();desc.insert("identifier",Json::String(format!("blockbenchstructure:{name}_feature")));
+    let mut body=Json::object();body.insert("description",desc);body.insert("structure_name",Json::String(format!("blockbenchstructure:{name}")));body.insert("facing_direction",Json::String("random".into()));
+    let mut constraints=Json::object();
+    if placement=="surface"||placement=="underwater"{constraints.insert("grounded",Json::object());}
+    if placement=="surface"{constraints.insert("unburied",Json::object());}
+    let allowed:&[&str]=match placement{"surface"=>&["minecraft:air","minecraft:grass_block","minecraft:dirt","minecraft:stone","minecraft:sand","minecraft:gravel"],"underwater"=>&["minecraft:air","minecraft:water","minecraft:stone","minecraft:dirt","minecraft:sand","minecraft:gravel"],_=>&["minecraft:air","minecraft:stone","minecraft:dirt","minecraft:deepslate","minecraft:granite","minecraft:andesite","minecraft:diorite"]};
+    let mut intersection=Json::object();intersection.insert("block_allowlist",Json::Array(allowed.iter().map(|v|Json::String((*v).into())).collect()));constraints.insert("block_intersection",intersection);body.insert("constraints",constraints);
+    feature.insert("minecraft:structure_template_feature",body);feature
+}
+fn natural_feature_rules_json(name:&str,tags:&[String],placement:&str,rarity_denominator:i64)->Json{
+    let mut rules=Json::object();rules.insert("format_version",Json::String("1.13.0".into()));
+    let mut description=Json::object();description.insert("identifier",Json::String(format!("blockbenchstructure:{name}_rule")));description.insert("places_feature",Json::String(format!("blockbenchstructure:{name}_feature")));
+    let mut biome_alternatives=Vec::new();for tag in tags{let mut test=Json::object();test.insert("test",Json::String("has_biome_tag".into()));test.insert("operator",Json::String("==".into()));test.insert("value",Json::String(tag.clone()));biome_alternatives.push(test);}
+    let mut any=Json::object();any.insert("any_of",Json::Array(biome_alternatives));
+    let mut conditions=Json::object();conditions.insert("placement_pass",Json::String(if placement=="underground"{"underground_pass"}else{"surface_pass"}.into()));conditions.insert("minecraft:biome_filter",Json::Array(vec![any]));
+    let y=match placement{"underground"=>"query.heightmap(variable.worldx, variable.worldz) - 16","underwater"=>"query.heightmap(variable.worldx, variable.worldz) - 1",_=>"query.heightmap(variable.worldx, variable.worldz)"};
+    let mut distribution=Json::object();distribution.insert("iterations",Json::Number(1.0));let mut chance=Json::object();chance.insert("numerator",Json::Number(1.0));chance.insert("denominator",Json::Number(rarity_denominator as f64));distribution.insert("scatter_chance",chance);
+    let uniform=|from:i64,to:i64|{let mut d=Json::object();d.insert("distribution",Json::String("uniform".into()));d.insert("extent",Json::Array(vec![Json::Number(from as f64),Json::Number(to as f64)]));d};
+    distribution.insert("x",uniform(0,16));distribution.insert("y",Json::String(y.into()));distribution.insert("z",uniform(0,16));
+    let mut description_rules=Json::object();description_rules.insert("description",description);description_rules.insert("conditions",conditions);description_rules.insert("distribution",distribution);rules.insert("minecraft:feature_rules",description_rules);rules
+}
+
 fn common_blocks()->Vec<&'static str>{vec!["minecraft:air","minecraft:stone","minecraft:granite","minecraft:diorite","minecraft:andesite","minecraft:deepslate","minecraft:cobblestone","minecraft:bedrock","minecraft:dirt","minecraft:coarse_dirt","minecraft:grass_block","minecraft:grass","minecraft:sand","minecraft:red_sand","minecraft:gravel","minecraft:oak_planks","minecraft:spruce_planks","minecraft:birch_planks","minecraft:jungle_planks","minecraft:acacia_planks","minecraft:dark_oak_planks","minecraft:mangrove_planks","minecraft:cherry_planks","minecraft:bamboo_planks","minecraft:oak_log","minecraft:spruce_log","minecraft:birch_log","minecraft:jungle_log","minecraft:acacia_log","minecraft:dark_oak_log","minecraft:oak_leaves","minecraft:glass","minecraft:white_wool","minecraft:orange_wool","minecraft:magenta_wool","minecraft:light_blue_wool","minecraft:yellow_wool","minecraft:lime_wool","minecraft:pink_wool","minecraft:gray_wool","minecraft:light_gray_wool","minecraft:cyan_wool","minecraft:purple_wool","minecraft:blue_wool","minecraft:brown_wool","minecraft:green_wool","minecraft:red_wool","minecraft:black_wool","minecraft:torch","minecraft:lantern","minecraft:sea_lantern","minecraft:glowstone","minecraft:bricks","minecraft:stone_bricks","minecraft:quartz_block","minecraft:iron_block","minecraft:gold_block","minecraft:diamond_block","minecraft:emerald_block","minecraft:water","minecraft:lava","minecraft:oak_stairs","minecraft:stone_brick_stairs","minecraft:oak_slab","minecraft:oak_fence","minecraft:oak_door","minecraft:oak_trapdoor","minecraft:chest","minecraft:barrel","minecraft:furnace","minecraft:crafting_table","minecraft:glass_pane","minecraft:ladder","minecraft:flower_pot","minecraft:bookshelf","minecraft:obsidian","minecraft:packed_ice","minecraft:snow_block","minecraft:clay","minecraft:terracotta","minecraft:white_concrete","minecraft:red_concrete","minecraft:blue_concrete","minecraft:white_concrete_powder","minecraft:sea_pickle","minecraft:coral_block","minecraft:prismarine","minecraft:amethyst_block","minecraft:copper_block","minecraft:trial_spawner","minecraft:crafter"]}
 
 fn field_schema(field:&str)->Json{
@@ -153,6 +228,9 @@ fn field_schema(field:&str)->Json{
         "block"=>{let mut text=Json::object();text.insert("type",Json::String("string".into()));let mut name=Json::object();name.insert("type",Json::String("string".into()));let mut states=Json::object();states.insert("type",Json::String("object".into()));states.insert("additionalProperties",Json::Bool(true));let mut props=Json::object();props.insert("name",name);props.insert("states",states);let mut req=Json::array();req.push(Json::String("name".into()));let mut obj=Json::object();obj.insert("type",Json::String("object".into()));obj.insert("properties",props);obj.insert("required",req);let mut variants=Json::array();variants.push(text);variants.push(obj);out.insert("anyOf",variants);},
         "size"|"position"|"from"|"to"=>{out.insert("type",Json::String("array".into()));let mut item=Json::object();item.insert("type",Json::String("integer".into()));item.insert("minimum",Json::Number(0.0));item.insert("maximum",Json::Number(512.0));out.insert("items",item);out.insert("minItems",Json::Number(3.0));out.insert("maxItems",Json::Number(3.0));},
         "operations"=>{out.insert("type",Json::String("array".into()));let mut item=Json::object();item.insert("type",Json::String("object".into()));item.insert("required",Json::Array(vec![Json::String("op".into())]));item.insert("additionalProperties",Json::Bool(true));out.insert("items",item);out.insert("minItems",Json::Number(1.0));out.insert("maxItems",Json::Number(256.0));},
+        "biome_tags"=>{out.insert("type",Json::String("array".into()));let mut item=Json::object();item.insert("type",Json::String("string".into()));out.insert("items",item);out.insert("minItems",Json::Number(1.0));out.insert("maxItems",Json::Number(32.0));},
+        "placement"=>{out.insert("type",Json::String("string".into()));out.insert("enum",Json::Array(vec![Json::String("surface".into()),Json::String("underground".into()),Json::String("underwater".into())]));},
+        "rarity_denominator"=>{out.insert("type",Json::String("integer".into()));out.insert("minimum",Json::Number(1.0));out.insert("maximum",Json::Number(1000000.0));},
         "rotation_degrees"=>{out.insert("type",Json::String("integer".into()));out.insert("enum",Json::Array(vec![Json::Number(0.0),Json::Number(90.0),Json::Number(180.0),Json::Number(270.0)]));},
         "y"|"limit"=>{out.insert("type",Json::String("integer".into()));out.insert("minimum",Json::Number(0.0));},
         "confirm_truncate"=>{out.insert("type",Json::String("boolean".into()));},
@@ -175,10 +253,69 @@ fn tool_catalog()->Json{
         ("structure_resize","Resize, preserving the origin corner. Structures containing entities are refused. If non-air blocks, liquids, or block-position data would be discarded, first inspect the result and retry with confirm_truncate=true only after approval.",vec![("id","Loaded structure id.",true),("size","New dimensions [x,y,z].",true),("confirm_truncate","Explicit confirmation for truncating non-air cells/liquids.",false)]),
         ("structure_undo","Undo the latest edit or transform (up to 64 edits).",vec![("id","Loaded structure id.",true)]),
         ("structure_slice","Read one horizontal y layer; returns up to 20,000 x/z cells.",vec![("id","Loaded structure id.",true),("y","Zero-based layer.",true),("limit","Optional 1..20,000 output cell limit.",false)]),
-        ("structure_preview_html","Generate a standalone HTML 3D preview with embedded download buttons for .mcstructure, .mcpack, and .mcaddon. The file works offline and is opened directly, not served by this HTTP port. Rendering is capped at 50,000 blocks and the complete HTML at 96 MiB.",vec![("id","Loaded structure id.",true),("file_name","Optional safe file name stem.",false)]),
+        ("structure_preview_html","Generate a standalone HTML WebGL2 texture preview with embedded download buttons for .mcstructure, .mcpack, and .mcaddon. Uses procedural pixel textures and GPU instancing; works offline and is opened directly, not served by this HTTP port. Caps: 50,000 visible blocks, 256 used block types, and 96 MiB HTML.",vec![("id","Loaded structure id.",true),("file_name","Optional safe file name stem.",false)]),
         ("structure_export","Export non-overwriting .mcstructure, .mcpack behavior pack, or .mcaddon (behavior and resource pack pair). Files stay under data/exports and can be downloaded from the returned URL.",vec![("id","Loaded structure id.",true),("format","mcstructure, mcpack or mcaddon.",true),("file_name","Optional safe filename stem.",false)]),
+        ("structure_export_natural_zip","Export a ZIP containing a behavior-pack manifest, embedded .mcstructure, feature JSON, feature-rule JSON, and install notes for natural world generation. Always ask the user for biome tags, placement (surface/underground/underwater), and rarity before calling; this tool has no defaults. This is a ZIP source package, not a standalone .mcstructure download or a tested in-game import.",vec![("id","Loaded structure id.",true),("biome_tags","One or more Bedrock biome tags selected by the user (for example overworld, plains, forest, desert). The pack matches any listed tag.",true),("placement","User-selected placement: surface, underground, or underwater.",true),("rarity_denominator","User-selected denominator N for a 1-in-N scatter chance (1..1,000,000); actual frequency varies.",true),("file_name","Optional safe ZIP filename stem.",false)]),
     ];
-    let tools:Vec<Json>=defs.into_iter().map(|(name,description,fields)|{let mut props=Json::object();let mut required=Json::array();for(field,desc,req)in fields{let mut p=field_schema(field);p.insert("description",Json::String(desc.into()));props.insert(field,p);if req{required.push(Json::String(field.into()));}}let mut schema=Json::object();schema.insert("type",Json::String("object".into()));schema.insert("properties",props);schema.insert("required",required);schema.insert("additionalProperties",Json::Bool(false));let mut o=Json::object();o.insert("name",Json::String(name.into()));o.insert("description",Json::String(description.into()));o.insert("input_schema",schema);o}).collect();let mut root=Json::object();root.insert("tools",Json::Array(tools));root.insert("count",Json::Number(16.0));root.insert("call_endpoint",Json::String("POST /api/call {\"name\":\"tool_name\",\"arguments\":{...}}".into()));root
+    let tools:Vec<Json>=defs.into_iter().map(|(name,description,fields)|{let mut props=Json::object();let mut required=Json::array();for(field,desc,req)in fields{let mut p=field_schema(field);p.insert("description",Json::String(desc.into()));props.insert(field,p);if req{required.push(Json::String(field.into()));}}let mut schema=Json::object();schema.insert("type",Json::String("object".into()));schema.insert("properties",props);schema.insert("required",required);schema.insert("additionalProperties",Json::Bool(false));let mut o=Json::object();o.insert("name",Json::String(name.into()));o.insert("description",Json::String(description.into()));o.insert("input_schema",schema);o}).collect();let mut root=Json::object();root.insert("tools",Json::Array(tools));root.insert("count",Json::Number(17.0));root.insert("call_endpoint",Json::String("POST /api/call {\"name\":\"tool_name\",\"arguments\":{...}}".into()));root
 }
 
-#[cfg(test)] mod tests {use super::*; #[test] fn safe_stems_reject_paths(){assert!(safe_stem("../hi").is_err());assert!(safe_stem("keep_this-1").is_ok());} #[test] fn schema_lists_expected_tools(){let j=tool_catalog();assert_eq!(j.get("count").and_then(Json::as_i64),Some(16));} #[test] fn batch_edit_is_atomic_and_undoable(){let mut state=AppState{root:PathBuf::from("."),projects:HashMap::new()};let create=json::parse(r#"{"id":"atomic","size":[2,2,2]}"#).unwrap();execute(&mut state,"structure_create",&create).unwrap();let invalid=json::parse(r#"{"id":"atomic","operations":[{"op":"fill","from":[0,0,0],"to":[1,1,1],"block":"minecraft:stone"},{"op":"set_block","position":[8,0,0],"block":"minecraft:dirt"}]}"#).unwrap();assert!(execute(&mut state,"structure_batch_edit",&invalid).is_err());assert_eq!(project(&state,"atomic").unwrap().structure.palette[0].name,"minecraft:air");let valid=json::parse(r#"{"id":"atomic","operations":[{"op":"fill","from":[0,0,0],"to":[1,1,1],"block":"minecraft:stone"},{"op":"set_block","position":[1,1,1],"block":"minecraft:dirt"}]}"#).unwrap();execute(&mut state,"structure_batch_edit",&valid).unwrap();assert_eq!(project(&state,"atomic").unwrap().structure.block_name(7),"minecraft:dirt");execute(&mut state,"structure_undo",&json::parse(r#"{"id":"atomic"}"#).unwrap()).unwrap();assert_eq!(project(&state,"atomic").unwrap().structure.palette[0].name,"minecraft:air");}}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_stems_reject_paths() {
+        assert!(safe_stem("../hi").is_err());
+        assert!(safe_stem("keep_this-1").is_ok());
+    }
+
+    #[test]
+    fn schema_lists_expected_tools() {
+        let catalog = tool_catalog();
+        assert_eq!(catalog.get("count").and_then(Json::as_i64), Some(17));
+        let tools = catalog.get("tools").and_then(Json::as_array).unwrap();
+        assert!(tools.iter().any(|tool| tool.get("name").and_then(Json::as_str) == Some("structure_export_natural_zip")));
+    }
+
+    #[test]
+    fn batch_edit_is_atomic_and_undoable() {
+        let mut state = AppState { root: PathBuf::from("."), projects: HashMap::new() };
+        let create = json::parse(r#"{"id":"atomic","size":[2,2,2]}"#).unwrap();
+        execute(&mut state, "structure_create", &create).unwrap();
+        let invalid = json::parse(r#"{"id":"atomic","operations":[{"op":"fill","from":[0,0,0],"to":[1,1,1],"block":"minecraft:stone"},{"op":"set_block","position":[8,0,0],"block":"minecraft:dirt"}]}"#).unwrap();
+        assert!(execute(&mut state, "structure_batch_edit", &invalid).is_err());
+        assert_eq!(project(&state, "atomic").unwrap().structure.palette[0].name, "minecraft:air");
+        let valid = json::parse(r#"{"id":"atomic","operations":[{"op":"fill","from":[0,0,0],"to":[1,1,1],"block":"minecraft:stone"},{"op":"set_block","position":[1,1,1],"block":"minecraft:dirt"}]}"#).unwrap();
+        execute(&mut state, "structure_batch_edit", &valid).unwrap();
+        assert_eq!(project(&state, "atomic").unwrap().structure.block_name(7), "minecraft:dirt");
+        execute(&mut state, "structure_undo", &json::parse(r#"{"id":"atomic"}"#).unwrap()).unwrap();
+        assert_eq!(project(&state, "atomic").unwrap().structure.palette[0].name, "minecraft:air");
+    }
+
+    #[test]
+    fn natural_spawn_zip_contains_pack_assets_and_matching_json() {
+        let root = std::env::temp_dir().join(format!("blockbenchstructure-test-{}", uuid()));
+        fs::create_dir_all(&root).unwrap();
+        let structure = Structure::new("test".into(), "Test Keep".into(), [1, 1, 1]).unwrap();
+        let path = make_natural_spawn_zip(&root, "my_build", &structure, &["plains".into(), "forest".into()], "surface", 20).unwrap();
+        let listing = Command::new("unzip").args(["-Z1", path.to_str().unwrap()]).output().unwrap();
+        assert!(listing.status.success());
+        let listing = String::from_utf8(listing.stdout).unwrap();
+        assert!(listing.lines().any(|p| p == "manifest.json"));
+        assert!(listing.lines().any(|p| p == "structures/blockbenchstructure/my_build.mcstructure"));
+        assert!(listing.lines().any(|p| p == "features/my_build.json"));
+        assert!(listing.lines().any(|p| p == "feature_rules/my_build.json"));
+        assert!(!listing.lines().any(|p| p == "my_build.mcstructure"));
+        let feature = Command::new("unzip").args(["-p", path.to_str().unwrap(), "features/my_build.json"]).output().unwrap();
+        let feature = json::parse(std::str::from_utf8(&feature.stdout).unwrap()).unwrap();
+        let feature_body = feature.get("minecraft:structure_template_feature").unwrap();
+        assert_eq!(feature_body.get("structure_name").and_then(Json::as_str), Some("blockbenchstructure:my_build"));
+        let rules = Command::new("unzip").args(["-p", path.to_str().unwrap(), "feature_rules/my_build.json"]).output().unwrap();
+        let rules = json::parse(std::str::from_utf8(&rules.stdout).unwrap()).unwrap();
+        let rules_body = rules.get("minecraft:feature_rules").unwrap();
+        assert_eq!(rules_body.get("description").unwrap().get("places_feature").and_then(Json::as_str), Some("blockbenchstructure:my_build_feature"));
+        assert_eq!(rules_body.get("distribution").unwrap().get("scatter_chance").unwrap().get("denominator").and_then(Json::as_i64), Some(20));
+        let _ = fs::remove_dir_all(root);
+    }
+}
