@@ -1,4 +1,5 @@
 # BlockBenchStructure
+# MIT LICENSE 
 
 A Rust-only, local HTTP tool server for creating and editing Minecraft Bedrock `.mcstructure` files without a graphical interface or MCP client. The API is designed so an AI agent can inspect the available tool schemas, make plain HTTP/JSON calls, and export `.mcstructure`, `.mcpack`, and `.mcaddon` files.
 
