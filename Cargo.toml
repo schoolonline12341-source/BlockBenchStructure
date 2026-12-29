@@ -1,0 +1,8 @@
+[package]
+name = "blockbench-structure"
+version = "0.1.0"
+edition = "2021"
+description = "Local HTTP tool server for creating and editing Minecraft Bedrock structures"
+license = "MIT"
+
+[dependencies]
